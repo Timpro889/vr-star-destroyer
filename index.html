@@ -374,12 +374,14 @@
       hudCtx.font = 'bold 36px sans-serif';
       hudCtx.fillText(line1, 256, 98);
       hudCtx.fillStyle = '#a8d8ff';
-      hudCtx.font = '22px sans-serif';
+      // 末行文字过长时自动缩小字号，避免超出面板
+      let fs2 = 22;
+      do { hudCtx.font = `${fs2}px sans-serif`; } while (fs2 > 13 && hudCtx.measureText(line2).width > 484 && --fs2);
       hudCtx.fillText(line2, 256, 134);
       hudTex.needsUpdate = true;
     }
 
-    // VR 内可点击的 3D 模式按钮（挂在 playerRig 左上方）
+    // VR 内可点击的 3D 模式按钮（挂在 playerRig 前方）：默认隐藏不挡视线，按手柄 B/Y 或握把键唤出/收起
     const vrBtnExplore = new THREE.Mesh(
       new THREE.PlaneGeometry(1.1, 0.36),
       new THREE.MeshBasicMaterial({ map: makeBtnTex('探索模式', '#1c4d8a'), side: THREE.DoubleSide })
@@ -396,7 +398,7 @@
 
     const vrUiGroup = new THREE.Group();
     vrUiGroup.add(vrBtnExplore, vrBtnShooter);
-    vrUiGroup.visible = false; // 仅在 VR 会话内显示
+    vrUiGroup.visible = false; // 默认隐藏（避免遮挡视野），VR 中按手柄键按需唤出
     playerRig.add(vrUiGroup);
     const vrButtons = [vrBtnExplore, vrBtnShooter];
 
@@ -468,10 +470,10 @@
 
     function updateHint() {
       if (currentMode === 'explore') {
-        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 · 舰体周围有 3 台机甲在飞 · H 显示菜单 | VR：左摇杆飞行，右摇杆转向';
+        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 · 舰体周围有 3 台机甲在飞 · H 显示菜单 | VR：左摇杆飞行 · 右摇杆转向 · 握把键/B/Y 唤出 3D 菜单';
         hud2d.style.display = 'none';
       } else {
-        hintEl.textContent = '射击模式：站在舰艏炮位朝舰艏前方开火 · 鼠标瞄准 + 左键射击 · H 显示菜单 | VR：右手柄扳机射击 · 无人机 100 分 / 敌人机甲 300~500 分';
+        hintEl.textContent = '射击模式：站在舰艏炮位朝舰艏前方开火 · 鼠标瞄准 + 左键射击 · H 显示菜单 | VR：右手柄扳机射击 · 握把键/B/Y 唤出 3D 菜单 · 无人机 100 分 / 敌人机甲 300~500 分';
         hud2d.style.display = 'block';
       }
     }
@@ -536,7 +538,7 @@
       if (gameActive) {
         drawHud3D('防御战 · 剩余时间 ' + t + 's', `得分: ${score}  击落: ${kills}`, '无人机 100 分 · 敌人机甲 300~500 分（3~5 发）');
       } else if (currentMode === 'shooter') {
-        drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '按 H 呼出菜单，点击"射击模式"重新挑战');
+        drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '按 H 呼出菜单重开（VR：握把/B/Y 键唤出 3D 按钮）');
       }
     }
 
@@ -637,12 +639,13 @@
 
       raycaster.set(origin, direction);
 
-      // 1) 在 VR 中检测是否点中 3D 模式按钮
-      if (renderer.xr.isPresenting) {
+      // 1) 在 VR 中检测是否点中 3D 模式按钮（仅菜单唤出时生效，隐藏时不拦截射击）
+      if (renderer.xr.isPresenting && vrUiGroup.visible) {
         const uiHits = raycaster.intersectObjects(vrButtons, false);
         if (uiHits.length > 0) {
           const action = uiHits[0].object.userData.action;
           setMode(action);
+          vrUiGroup.visible = false; // 选完自动收起，恢复无遮挡视野
           return;
         }
       }
@@ -1218,9 +1221,40 @@
     }
 
     // ---------------- 9. VR 会话切换 ----------------
+    // VR 的 3D 模式按钮默认隐藏不挡视线：按手柄 B/Y（或握把 squeeze 键）按需唤出/收起，选完模式后自动收起
+    let vrMenuBtnHeld = false;
+    function toggleVrMenu() {
+      if (!renderer.xr.isPresenting) return;
+      vrUiGroup.visible = !vrUiGroup.visible;
+      const session = renderer.xr.getSession();
+      if (session) {
+        for (const src of session.inputSources) {
+          const gp = src.gamepad;
+          if (!gp) continue;
+          try { if (gp.hapticActuators && gp.hapticActuators[0]) gp.hapticActuators[0].pulse(0.35, 40); } catch (e) { /* 部分手柄无震动，忽略 */ }
+        }
+      }
+    }
+    // 握把键（squeeze）切换
+    controllerRight.addEventListener('squeezestart', toggleVrMenu);
+    controllerLeft.addEventListener('squeezestart', toggleVrMenu);
+    // 面键 A/X（buttons[4]）、B/Y（buttons[5]）：每帧轮询，只在按下沿切换一次
+    function pollVrMenuButton() {
+      const session = renderer.xr.getSession();
+      if (!session) return;
+      let down = false;
+      for (const src of session.inputSources) {
+        const gp = src.gamepad;
+        if (gp && gp.buttons && ((gp.buttons[4] && gp.buttons[4].pressed) || (gp.buttons[5] && gp.buttons[5].pressed))) down = true;
+      }
+      if (down && !vrMenuBtnHeld) toggleVrMenu();
+      vrMenuBtnHeld = down;
+    }
+
     renderer.xr.addEventListener('sessionstart', () => {
       controls.enabled = false;
-      vrUiGroup.visible = true;
+      vrUiGroup.visible = false; // 进 VR 默认隐藏 3D 菜单，按手柄键再唤出
+      vrMenuBtnHeld = true;      // 进 VR 瞬间若正按着面键先锁住，松开后才允许触发
       blaster.visible = currentMode === 'shooter';
       hudMesh.visible = currentMode === 'shooter';
     });
@@ -1240,6 +1274,7 @@
 
     renderer.setAnimationLoop(() => {
       const dt = Math.min(clock.getDelta(), 0.05);
+      if (renderer.xr.isPresenting) pollVrMenuButton(); // VR 中按手柄 B/Y 键唤出/收起 3D 模式按钮
 
       // (A) 探索模式自由飞行
       if (currentMode === 'explore') {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>WebXR 共和国歼星舰（Venator Class）3D 太空场景</title>
+  <title>WebXR 共和国歼星舰 · 探索与射击模式</title>
   <style>
     html, body {
       margin: 0;
@@ -14,27 +14,70 @@
       background-color: #02050c;
       font-family: system-ui, -apple-system, sans-serif;
     }
-    #hint {
+    #ui-bar {
       position: fixed;
-      top: 16px;
+      top: 14px;
       left: 50%;
       transform: translateX(-50%);
-      color: rgba(230, 240, 255, 0.92);
-      background: rgba(10, 18, 36, 0.8);
-      border: 1px solid rgba(120, 170, 255, 0.35);
-      padding: 8px 18px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      z-index: 20;
+      background: rgba(8, 16, 32, 0.78);
+      border: 1px solid rgba(110, 175, 255, 0.35);
+      padding: 6px 12px;
+      border-radius: 999px;
+      backdrop-filter: blur(8px);
+    }
+    .mode-btn {
+      background: rgba(40, 68, 110, 0.55);
+      color: #dcebff;
+      border: 1px solid rgba(120, 180, 255, 0.4);
+      padding: 6px 14px;
       border-radius: 999px;
       font-size: 13px;
-      letter-spacing: 0.5px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .mode-btn.active {
+      background: #2b7fff;
+      color: #fff;
+      border-color: #82b8ff;
+      box-shadow: 0 0 12px rgba(43, 127, 255, 0.6);
+    }
+    #hint {
+      position: fixed;
+      top: 62px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(220, 235, 255, 0.9);
+      background: rgba(8, 14, 28, 0.68);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 12px;
       pointer-events: none;
-      z-index: 10;
+      z-index: 15;
       white-space: nowrap;
+    }
+    #hud-2d {
+      position: fixed;
+      top: 102px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: #7ee8ff;
+      font-size: 18px;
+      font-weight: bold;
+      letter-spacing: 1px;
+      text-shadow: 0 0 10px rgba(0, 200, 255, 0.7);
+      pointer-events: none;
+      z-index: 15;
+      display: none;
     }
     #credit {
       position: fixed;
       bottom: 12px;
       right: 16px;
-      color: rgba(180, 200, 230, 0.6);
+      color: rgba(180, 200, 230, 0.55);
       font-size: 11px;
       pointer-events: none;
       z-index: 10;
@@ -50,7 +93,12 @@
   </script>
 </head>
 <body>
-  <div id="hint">正在加载歼星舰模型（70MB）：0%...</div>
+  <div id="ui-bar">
+    <button id="btn-explore" class="mode-btn active">探索模式</button>
+    <button id="btn-shooter" class="mode-btn">射击模式 (60s)</button>
+  </div>
+  <div id="hint">正在加载歼星舰模型：0%...</div>
+  <div id="hud-2d">时间: 60s | 击落: 0 | 得分: 0</div>
   <div id="credit">3D Model: "Venator Class Star Destroyer" by ForkyForklift (CC BY)</div>
 
   <script type="module">
@@ -61,18 +109,55 @@
     import { VRButton } from 'three/addons/webxr/VRButton.js';
 
     const hintEl = document.getElementById('hint');
+    const hud2d = document.getElementById('hud-2d');
+    const btnExplore = document.getElementById('btn-explore');
+    const btnShooter = document.getElementById('btn-shooter');
 
-    // 1. 场景、相机与渲染器
+    // ---------------- 1. 音效引擎 (Web Audio API，无需外部音频) ----------------
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    }
+    function playLaserSound() {
+      ensureAudio();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(980, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(160, audioCtx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.15);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.15);
+    }
+    function playExplosionSound() {
+      ensureAudio();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(220, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.25);
+      gain.gain.setValueAtTime(0.22, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.26);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.26);
+    }
+
+    // ---------------- 2. 场景、相机与 playerRig ----------------
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x02050c);
 
-    const camera = new THREE.PerspectiveCamera(
-      55,
-      window.innerWidth / window.innerHeight,
-      0.5,
-      6000
-    );
-    camera.position.set(260, 150, 280);
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.2, 6000);
+    // 用 playerRig 包裹相机和手柄，移动时只动 playerRig（兼容 WebXR 规范）
+    const playerRig = new THREE.Group();
+    playerRig.position.set(220, 120, 240);
+    playerRig.add(camera);
+    scene.add(playerRig);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -83,30 +168,14 @@
     document.body.appendChild(renderer.domElement);
     document.body.appendChild(VRButton.createButton(renderer));
 
-    // 全方位 3D 自由视角控制器
+    // 电脑端轨道/视角控制
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
-    controls.enablePan = true;
-    controls.enableZoom = true;
-    controls.minDistance = 20;
-    controls.maxDistance = 1800;
     controls.target.set(0, 0, 0);
     controls.update();
 
-    // 进入/退出 VR 时的视角切换
-    renderer.xr.addEventListener('sessionstart', () => {
-      controls.enabled = false;
-      camera.position.set(0, 55, 160);
-    });
-    renderer.xr.addEventListener('sessionend', () => {
-      controls.enabled = true;
-      camera.position.set(260, 150, 280);
-      controls.target.set(0, 0, 0);
-      controls.update();
-    });
-
-    // 2. 太空布光（兼顾金属反光与阴影层次）
+    // ---------------- 3. 灯光、星空与行星 ----------------
     const sunLight = new THREE.DirectionalLight(0xfff6e5, 3.4);
     sunLight.position.set(320, 240, 180);
     scene.add(sunLight);
@@ -118,13 +187,11 @@
     const ambientLight = new THREE.HemisphereLight(0x7c96b8, 0x243044, 1.25);
     scene.add(ambientLight);
 
-    // 3. 360° 球形星空
     function createStarfield() {
       const count = 5500;
       const positions = new Float32Array(count * 3);
       const colors = new Float32Array(count * 3);
       const color = new THREE.Color();
-
       for (let i = 0; i < count; i++) {
         const r = 1400 + Math.random() * 2200;
         const theta = Math.random() * Math.PI * 2;
@@ -132,29 +199,22 @@
         positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
         positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
         positions[i * 3 + 2] = r * Math.cos(phi);
-
         const tint = Math.random();
         if (tint < 0.2) color.setHex(0xb8d4ff);
         else if (tint < 0.35) color.setHex(0xffe6c4);
         else color.setHex(0xffffff);
-
         const b = 0.65 + Math.random() * 0.35;
         colors[i * 3] = color.r * b;
         colors[i * 3 + 1] = color.g * b;
         colors[i * 3 + 2] = color.b * b;
       }
-
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      return new THREE.Points(
-        geo,
-        new THREE.PointsMaterial({ size: 3.0, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false })
-      );
+      return new THREE.Points(geo, new THREE.PointsMaterial({ size: 3.0, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false }));
     }
     scene.add(createStarfield());
 
-    // 4. 远处的蓝色气态巨行星
     function createPlanet() {
       const group = new THREE.Group();
       const canvas = document.createElement('canvas');
@@ -173,149 +233,513 @@
         ctx.fillStyle = `rgba(225, 240, 255, ${0.06 + Math.random() * 0.1})`;
         ctx.fillRect(0, Math.random() * 256, 512, 3 + Math.random() * 14);
       }
-
-      const planet = new THREE.Mesh(
+      group.add(new THREE.Mesh(
         new THREE.SphereGeometry(290, 48, 32),
         new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(canvas), roughness: 0.88 })
-      );
-      group.add(planet);
-
-      const atmo = new THREE.Mesh(
+      ));
+      group.add(new THREE.Mesh(
         new THREE.SphereGeometry(304, 48, 32),
-        new THREE.MeshBasicMaterial({
-          color: 0x62aeff,
-          transparent: true,
-          opacity: 0.2,
-          side: THREE.BackSide,
-          blending: THREE.AdditiveBlending
-        })
-      );
-      group.add(atmo);
-
+        new THREE.MeshBasicMaterial({ color: 0x62aeff, transparent: true, opacity: 0.2, side: THREE.BackSide, blending: THREE.AdditiveBlending })
+      ));
       group.position.set(-620, -90, -1250);
       return group;
     }
     scene.add(createPlanet());
 
-    // 5. 加载 venator_class_star_destroyer.glb 并自动居中/归一化尺寸
+    // ---------------- 4. 加载压缩后的 venator_opt.glb ----------------
     const dracoLoader = new DRACOLoader();
     dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/');
-
     const gltfLoader = new GLTFLoader();
     gltfLoader.setDRACOLoader(dracoLoader);
 
     let destroyerModel = null;
-
     gltfLoader.load(
       './venator_opt.glb',
       (gltf) => {
         const model = gltf.scene;
-
-        // 计算原始包围盒，等比缩放到 620 米长度，并居中放在原点
         const box = new THREE.Box3().setFromObject(model);
         const size = box.getSize(new THREE.Vector3());
         const center = box.getCenter(new THREE.Vector3());
         const maxDim = Math.max(size.x, size.y, size.z) || 1;
         const scale = 620 / maxDim;
-
         model.scale.setScalar(scale);
-        model.position.set(
-          -center.x * scale,
-          -center.y * scale,
-          -center.z * scale
-        );
-
-        // 微调材质环境光响应，防止金属部分过暗
-        model.traverse((child) => {
-          if (child.isMesh && child.material) {
-            child.material.envMapIntensity = 1.2;
-            child.material.needsUpdate = true;
+        model.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
+        model.traverse((c) => {
+          if (c.isMesh && c.material) {
+            c.material.envMapIntensity = 1.2;
+            c.material.needsUpdate = true;
           }
         });
-
         destroyerModel = model;
         scene.add(model);
-
-        hintEl.textContent = '左键拖拽：全方位旋转 · 滚轮：缩放 · 右键：平移 · 戴上头显点击底部按钮进入 VR';
+        updateHint();
       },
       (xhr) => {
         if (xhr.total > 0) {
-          const percent = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
-          hintEl.textContent = `正在加载歼星舰模型：${percent}%...`;
-        } else {
-          const mb = (xhr.loaded / (1024 * 1024)).toFixed(1);
-          hintEl.textContent = `正在加载歼星舰模型：已加载 ${mb} MB...`;
+          hintEl.textContent = `正在加载歼星舰模型：${Math.min(100, Math.round((xhr.loaded / xhr.total) * 100))}%...`;
         }
       },
-      (error) => {
-        console.error('GLB 加载失败:', error);
-        hintEl.style.borderColor = '#ff6b6b';
-        hintEl.style.color = '#ffd6d6';
-        hintEl.textContent = '加载失败：请确认 venator_class_star_destroyer.glb 与 index.html 在同一目录且用本地服务器打开';
+      (err) => {
+        console.error(err);
+        hintEl.textContent = '加载失败：请确认 venator_opt.glb 存在且使用 HTTPS 或本地服务器打开';
       }
     );
 
-    // 6. 护卫战机编队
-    const fighters = [];
-    const wingMat = new THREE.MeshStandardMaterial({ color: 0x353e4a, roughness: 0.55, metalness: 0.5 });
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xb5c0cc, roughness: 0.45, metalness: 0.4 });
-    const fighterGlowMat = new THREE.MeshBasicMaterial({ color: 0x60d8ff });
+    // ---------------- 5. 射击模式：全息防御甲板 + 3D HUD 面板 ----------------
+    const shooterDeck = new THREE.Group();
+    shooterDeck.position.set(0, 62, 130); // 位于舰体上方开阔位置
+    const deckBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(7, 7.5, 0.5, 32),
+      new THREE.MeshStandardMaterial({ color: 0x1a2638, roughness: 0.4, metalness: 0.7 })
+    );
+    deckBase.position.y = -0.25;
+    shooterDeck.add(deckBase);
+    const deckRing = new THREE.Mesh(
+      new THREE.TorusGeometry(7, 0.08, 8, 48),
+      new THREE.MeshBasicMaterial({ color: 0x38d0ff })
+    );
+    deckRing.rotation.x = Math.PI / 2;
+    deckRing.position.y = 0.05;
+    shooterDeck.add(deckRing);
+    shooterDeck.visible = false;
+    scene.add(shooterDeck);
 
-    function createTieLikeFighter() {
-      const f = new THREE.Group();
-      const pod = new THREE.Mesh(new THREE.SphereGeometry(1.3, 10, 8), bodyMat);
-      const wingL = new THREE.Mesh(new THREE.BoxGeometry(0.2, 5.5, 4.2), wingMat);
-      wingL.position.x = -2.6;
-      const wingR = wingL.clone();
-      wingR.position.x = 2.6;
-      const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 5.2, 8), bodyMat);
-      strut.rotation.z = Math.PI / 2;
-      const glow = new THREE.Mesh(new THREE.SphereGeometry(0.42, 8, 6), fighterGlowMat);
-      glow.position.z = 1.3;
-      f.add(pod, wingL, wingR, strut, glow);
-      return f;
+    // VR 3D Canvas HUD（显示时间、分数、以及可点击的模式切换按钮）
+    const hudCanvas = document.createElement('canvas');
+    hudCanvas.width = 512;
+    hudCanvas.height = 160;
+    const hudCtx = hudCanvas.getContext('2d');
+    const hudTex = new THREE.CanvasTexture(hudCanvas);
+    const hudMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.6, 1.12),
+      new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, side: THREE.DoubleSide })
+    );
+    hudMesh.position.set(0, 3.2, -5.5);
+    playerRig.add(hudMesh);
+
+    function drawHud3D(title, line1, line2) {
+      hudCtx.clearRect(0, 0, 512, 160);
+      hudCtx.fillStyle = 'rgba(6, 18, 38, 0.78)';
+      hudCtx.strokeStyle = '#3cb8ff';
+      hudCtx.lineWidth = 4;
+      hudCtx.fillRect(6, 6, 500, 148);
+      hudCtx.strokeRect(6, 6, 500, 148);
+      hudCtx.fillStyle = '#7ee8ff';
+      hudCtx.font = 'bold 30px sans-serif';
+      hudCtx.textAlign = 'center';
+      hudCtx.fillText(title, 256, 48);
+      hudCtx.fillStyle = '#ffffff';
+      hudCtx.font = 'bold 36px sans-serif';
+      hudCtx.fillText(line1, 256, 98);
+      hudCtx.fillStyle = '#a8d8ff';
+      hudCtx.font = '22px sans-serif';
+      hudCtx.fillText(line2, 256, 134);
+      hudTex.needsUpdate = true;
     }
 
-    for (let i = 0; i < 8; i++) {
-      const fighter = createTieLikeFighter();
-      fighter.position.set(
-        (i % 2 === 0 ? -1 : 1) * (80 + i * 26),
-        35 + (i % 3) * 18,
-        -150 - i * 55
+    // VR 内可点击的 3D 模式按钮（挂在 playerRig 左上方）
+    const vrBtnExplore = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.1, 0.36),
+      new THREE.MeshBasicMaterial({ map: makeBtnTex('探索模式', '#1c4d8a'), side: THREE.DoubleSide })
+    );
+    vrBtnExplore.position.set(-0.7, 2.2, -3.8);
+    vrBtnExplore.userData = { action: 'explore' };
+
+    const vrBtnShooter = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.1, 0.36),
+      new THREE.MeshBasicMaterial({ map: makeBtnTex('射击模式(60s)', '#8a2b2b'), side: THREE.DoubleSide })
+    );
+    vrBtnShooter.position.set(0.7, 2.2, -3.8);
+    vrBtnShooter.userData = { action: 'shooter' };
+
+    const vrUiGroup = new THREE.Group();
+    vrUiGroup.add(vrBtnExplore, vrBtnShooter);
+    vrUiGroup.visible = false; // 仅在 VR 会话内显示
+    playerRig.add(vrUiGroup);
+    const vrButtons = [vrBtnExplore, vrBtnShooter];
+
+    function makeBtnTex(text, bg) {
+      const c = document.createElement('canvas');
+      c.width = 256; c.height = 84;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 256, 84);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, 252, 80);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 128, 42);
+      return new THREE.CanvasTexture(c);
+    }
+
+    // ---------------- 6. 手柄与光束枪模型 ----------------
+    const controllerRight = renderer.xr.getController(0);
+    const controllerLeft = renderer.xr.getController(1);
+    playerRig.add(controllerRight, controllerLeft);
+
+    // 射线激光（探索模式点按钮 / 射击模式瞄准）
+    const rayGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -250)]);
+    const rayLine = new THREE.Line(rayGeo, new THREE.LineBasicMaterial({ color: 0x38e0ff, transparent: true, opacity: 0.7 }));
+    controllerRight.add(rayLine);
+
+    // 科幻光束枪（挂在右手柄上，仅射击模式显示）
+    const blaster = new THREE.Group();
+    const gunBody = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 0.12, 0.38),
+      new THREE.MeshStandardMaterial({ color: 0x262f3d, roughness: 0.4, metalness: 0.8 })
+    );
+    gunBody.position.set(0, -0.02, -0.1);
+    const gunBarrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.022, 0.028, 0.26, 10),
+      new THREE.MeshStandardMaterial({ color: 0x5c6d82, roughness: 0.3, metalness: 0.9 })
+    );
+    gunBarrel.rotation.x = Math.PI / 2;
+    gunBarrel.position.set(0, 0.02, -0.35);
+    const gunGlow = new THREE.Mesh(
+      new THREE.BoxGeometry(0.025, 0.025, 0.32),
+      new THREE.MeshBasicMaterial({ color: 0x00f0ff })
+    );
+    gunGlow.position.set(0, 0.045, -0.12);
+    blaster.add(gunBody, gunBarrel, gunGlow);
+    blaster.visible = false;
+    controllerRight.add(blaster);
+
+    // ---------------- 7. 游戏状态机（探索 / 射击） ----------------
+    let currentMode = 'explore'; // 'explore' | 'shooter'
+    let gameActive = false;
+    let timeLeft = 60;
+    let score = 0;
+    let kills = 0;
+    let spawnTimer = 0;
+
+    const drones = [];
+    const beams = [];
+    const explosions = [];
+
+    function updateHint() {
+      if (currentMode === 'explore') {
+        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 | VR：左摇杆自由飞行，右摇杆转向';
+        hud2d.style.display = 'none';
+      } else {
+        hintEl.textContent = '射击模式：鼠标移动瞄准，左键发射光束 | VR：扣动右手柄扳机键射击攻击型无人机！';
+        hud2d.style.display = 'block';
+      }
+    }
+
+    function setMode(mode) {
+      currentMode = mode;
+      btnExplore.classList.toggle('active', mode === 'explore');
+      btnShooter.classList.toggle('active', mode === 'shooter');
+      clearDrones();
+
+      if (mode === 'explore') {
+        gameActive = false;
+        shooterDeck.visible = false;
+        blaster.visible = false;
+        hudMesh.visible = false;
+        playerRig.position.set(220, 120, 240);
+        playerRig.rotation.set(0, 0, 0);
+        controls.enabled = !renderer.xr.isPresenting;
+        controls.target.set(0, 0, 0);
+        controls.update();
+      } else {
+        shooterDeck.visible = true;
+        blaster.visible = renderer.xr.isPresenting;
+        hudMesh.visible = renderer.xr.isPresenting;
+        // 将玩家固定在战舰上方防御甲板，面向 -Z 迎击无人机
+        playerRig.position.set(0, 62, 130);
+        playerRig.rotation.set(0, 0, 0);
+        camera.position.set(0, 1.7, 0);
+        if (!renderer.xr.isPresenting) {
+          controls.enabled = false;
+          camera.rotation.set(0, 0, 0);
+        }
+        startGame();
+      }
+      updateHint();
+    }
+
+    function startGame() {
+      clearDrones();
+      timeLeft = 60;
+      score = 0;
+      kills = 0;
+      spawnTimer = 0.5;
+      gameActive = true;
+      updateHudText();
+    }
+
+    function clearDrones() {
+      drones.forEach(d => scene.remove(d));
+      drones.length = 0;
+    }
+
+    function updateHudText() {
+      const t = Math.max(0, Math.ceil(timeLeft));
+      hud2d.textContent = `时间: ${t}s | 击落: ${kills} | 得分: ${score}`;
+      if (gameActive) {
+        drawHud3D('防御战 · 剩余时间 ' + t + 's', `得分: ${score}  击落: ${kills}`, '扣动扳机击落红色攻击无人机');
+      } else if (currentMode === 'shooter') {
+        drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '点击上方"射击模式"重新挑战');
+      }
+    }
+
+    btnExplore.addEventListener('click', () => setMode('explore'));
+    btnShooter.addEventListener('click', () => setMode('shooter'));
+
+    // ---------------- 8. 生成攻击型无人机、光束发射与爆炸 ----------------
+    const droneBodyMat = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.4, metalness: 0.8 });
+    const droneEyeMat = new THREE.MeshBasicMaterial({ color: 0xff2a2a });
+    const droneRingMat = new THREE.MeshBasicMaterial({ color: 0xff5522 });
+
+    function spawnDrone() {
+      const g = new THREE.Group();
+      g.add(new THREE.Mesh(new THREE.OctahedronGeometry(2.6, 1), droneBodyMat));
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(1.1, 10, 10), droneEyeMat);
+      eye.position.z = 2.0;
+      g.add(eye);
+      const wing = new THREE.Mesh(new THREE.TorusGeometry(3.8, 0.25, 6, 12), droneRingMat);
+      g.add(wing);
+
+      // 从战舰前方 160~260 米的扇形空域随机生成
+      const angle = (Math.random() - 0.5) * Math.PI * 0.65;
+      const dist = 160 + Math.random() * 100;
+      g.position.set(
+        Math.sin(angle) * dist,
+        45 + Math.random() * 65,
+        130 - Math.cos(angle) * dist
       );
-      fighter.userData = { speed: 22 + Math.random() * 14, startZ: 320, endZ: -580 };
-      scene.add(fighter);
-      fighters.push(fighter);
+      g.userData = {
+        speed: 22 + Math.random() * 18 + (60 - timeLeft) * 0.35, // 越到后面越快
+        spin: (Math.random() - 0.5) * 4,
+        points: 100
+      };
+      scene.add(g);
+      drones.push(g);
     }
 
-    // 7. 自适应与渲染循环
+    function spawnExplosion(pos) {
+      const pCount = 16;
+      const group = new THREE.Group();
+      group.position.copy(pos);
+      const mat = new THREE.MeshBasicMaterial({ color: 0xff8833 });
+      for (let i = 0; i < pCount; i++) {
+        const shard = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), mat);
+        shard.userData = {
+          vel: new THREE.Vector3((Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28)
+        };
+        group.add(shard);
+      }
+      group.userData = { life: 0.45 };
+      scene.add(group);
+      explosions.push(group);
+    }
+
+    const raycaster = new THREE.Raycaster();
+    const tempMatrix = new THREE.Matrix4();
+
+    function fireFromRay(origin, direction) {
+      playLaserSound();
+      // 创建视觉光束（快速飞出并淡出）
+      const beamGeo = new THREE.CylinderGeometry(0.08, 0.08, 30, 6);
+      beamGeo.rotateX(Math.PI / 2);
+      const beam = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color: 0x00f6ff }));
+      beam.position.copy(origin).addScaledVector(direction, 15);
+      beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), direction);
+      beam.userData = { vel: direction.clone().multiplyScalar(360), life: 0.7 };
+      scene.add(beam);
+      beams.push(beam);
+
+      raycaster.set(origin, direction);
+
+      // 1) 在 VR 中检测是否点中 3D 模式按钮
+      if (renderer.xr.isPresenting) {
+        const uiHits = raycaster.intersectObjects(vrButtons, false);
+        if (uiHits.length > 0) {
+          const action = uiHits[0].object.userData.action;
+          setMode(action);
+          return;
+        }
+      }
+
+      // 2) 射击模式下检测击中无人机
+      if (currentMode === 'shooter' && gameActive) {
+        const hits = raycaster.intersectObjects(drones, true);
+        if (hits.length > 0) {
+          let target = hits[0].object;
+          while (target.parent && !drones.includes(target)) target = target.parent;
+          const idx = drones.indexOf(target);
+          if (idx !== -1) {
+            playExplosionSound();
+            spawnExplosion(target.position);
+            scene.remove(target);
+            drones.splice(idx, 1);
+            kills += 1;
+            score += target.userData.points || 100;
+            updateHudText();
+          }
+        }
+      }
+    }
+
+    // VR 右手柄扳机键触发
+    controllerRight.addEventListener('selectstart', () => {
+      tempMatrix.identity().extractRotation(controllerRight.matrixWorld);
+      const origin = new THREE.Vector3().setFromMatrixPosition(controllerRight.matrixWorld);
+      const dir = new THREE.Vector3(0, 0, -1).applyMatrix4(tempMatrix).normalize();
+      fireFromRay(origin, dir);
+    });
+
+    // 电脑端：射击模式下用鼠标转动视角瞄准 + 左键开枪
+    let pcYaw = 0, pcPitch = 0;
+    const keys = {};
+    window.addEventListener('keydown', (e) => (keys[e.code] = true));
+    window.addEventListener('keyup', (e) => (keys[e.code] = false));
+    window.addEventListener('mousemove', (e) => {
+      if (currentMode === 'shooter' && !renderer.xr.isPresenting) {
+        pcYaw = -((e.clientX / window.innerWidth) * 2 - 1) * 0.9;
+        pcPitch = -((e.clientY / window.innerHeight) * 2 - 1) * 0.55;
+        camera.rotation.order = 'YXZ';
+        camera.rotation.y = pcYaw;
+        camera.rotation.x = pcPitch;
+      }
+    });
+    window.addEventListener('mousedown', (e) => {
+      if (e.target.tagName === 'BUTTON') return;
+      if (currentMode === 'shooter' && !renderer.xr.isPresenting) {
+        const origin = new THREE.Vector3();
+        const dir = new THREE.Vector3();
+        camera.getWorldPosition(origin);
+        camera.getWorldDirection(dir);
+        fireFromRay(origin, dir);
+      }
+    });
+
+    // ---------------- 9. VR 会话切换 ----------------
+    renderer.xr.addEventListener('sessionstart', () => {
+      controls.enabled = false;
+      vrUiGroup.visible = true;
+      blaster.visible = currentMode === 'shooter';
+      hudMesh.visible = currentMode === 'shooter';
+    });
+    renderer.xr.addEventListener('sessionend', () => {
+      vrUiGroup.visible = false;
+      blaster.visible = false;
+      hudMesh.visible = false;
+      if (currentMode === 'explore') controls.enabled = true;
+    });
+
+    // ---------------- 10. 主循环：太空飞行 + 无人机波次 + 粒子 ----------------
+    let snapTurnReady = true;
+    const clock = new THREE.Clock();
+    const moveDir = new THREE.Vector3();
+    const camForward = new THREE.Vector3();
+    const camRight = new THREE.Vector3();
+
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      // (A) 探索模式自由飞行
+      if (currentMode === 'explore') {
+        if (renderer.xr.isPresenting) {
+          const session = renderer.xr.getSession();
+          if (session) {
+            for (const src of session.inputSources) {
+              if (!src.gamepad) continue;
+              const axes = src.gamepad.axes;
+              if (src.handedness === 'left') {
+                // 左摇杆：沿头显视线方向三维自由飞行（宇航员模式）
+                const sx = Math.abs(axes[2]) > 0.12 ? axes[2] : 0;
+                const sy = Math.abs(axes[3]) > 0.12 ? axes[3] : 0;
+                if (sx !== 0 || sy !== 0) {
+                  camera.getWorldDirection(camForward).normalize();
+                  camRight.crossVectors(camForward, new THREE.Vector3(0, 1, 0)).normalize();
+                  moveDir.set(0, 0, 0)
+                    .addScaledVector(camForward, -sy)
+                    .addScaledVector(camRight, sx);
+                  playerRig.position.addScaledVector(moveDir, 65 * dt);
+                }
+              } else if (src.handedness === 'right') {
+                // 右摇杆：Snap Turn 每次旋转 30° 防眩晕
+                const rx = axes[2];
+                if (Math.abs(rx) > 0.65 && snapTurnReady) {
+                  playerRig.rotation.y -= Math.sign(rx) * (Math.PI / 6);
+                  snapTurnReady = false;
+                } else if (Math.abs(rx) < 0.25) {
+                  snapTurnReady = true;
+                }
+              }
+            }
+          }
+        } else {
+          // 电脑端 WASD + Q/E + Shift 太空飞行
+          const speed = (keys['ShiftLeft'] || keys['ShiftRight'] ? 180 : 75) * dt;
+          camera.getWorldDirection(camForward).normalize();
+          camRight.crossVectors(camForward, new THREE.Vector3(0, 1, 0)).normalize();
+          if (keys['KeyW']) { camera.position.addScaledVector(camForward, speed); controls.target.addScaledVector(camForward, speed); }
+          if (keys['KeyS']) { camera.position.addScaledVector(camForward, -speed); controls.target.addScaledVector(camForward, -speed); }
+          if (keys['KeyD']) { camera.position.addScaledVector(camRight, speed); controls.target.addScaledVector(camRight, speed); }
+          if (keys['KeyA']) { camera.position.addScaledVector(camRight, -speed); controls.target.addScaledVector(camRight, -speed); }
+          if (keys['KeyE']) { camera.position.y += speed; controls.target.y += speed; }
+          if (keys['KeyQ']) { camera.position.y -= speed; controls.target.y -= speed; }
+          controls.update();
+        }
+      }
+
+      // (B) 射击模式逻辑（60 秒倒计时 + 刷怪 + 飞行）
+      if (currentMode === 'shooter' && gameActive) {
+        timeLeft -= dt;
+        if (timeLeft <= 0) {
+          timeLeft = 0;
+          gameActive = false;
+          updateHudText();
+        } else {
+          spawnTimer -= dt;
+          if (spawnTimer <= 0) {
+            spawnDrone();
+            spawnTimer = Math.max(0.55, 1.4 - (60 - timeLeft) * 0.014);
+          }
+          updateHudText();
+        }
+
+        const targetPos = shooterDeck.position;
+        for (let i = drones.length - 1; i >= 0; i--) {
+          const d = drones[i];
+          moveDir.subVectors(targetPos, d.position).normalize();
+          d.position.addScaledVector(moveDir, d.userData.speed * dt);
+          d.rotation.z += d.userData.spin * dt;
+          if (d.position.distanceTo(targetPos) < 9) {
+            spawnExplosion(d.position);
+            scene.remove(d);
+            drones.splice(i, 1);
+          }
+        }
+      }
+
+      // (C) 更新光束与爆炸粒子
+      for (let i = beams.length - 1; i >= 0; i--) {
+        const b = beams[i];
+        b.position.addScaledVector(b.userData.vel, dt);
+        b.userData.life -= dt;
+        if (b.userData.life <= 0) { scene.remove(b); beams.splice(i, 1); }
+      }
+      for (let i = explosions.length - 1; i >= 0; i--) {
+        const e = explosions[i];
+        e.userData.life -= dt;
+        e.children.forEach(s => s.position.addScaledVector(s.userData.vel, dt));
+        if (e.userData.life <= 0) { scene.remove(e); explosions.splice(i, 1); }
+      }
+
+      renderer.render(scene, camera);
+    });
+
     window.addEventListener('resize', () => {
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
       renderer.setSize(window.innerWidth, window.innerHeight);
-    });
-
-    const clock = new THREE.Clock();
-    renderer.setAnimationLoop(() => {
-      const dt = Math.min(clock.getDelta(), 0.05);
-      const t = clock.elapsedTime;
-
-      // 让巨舰带有极轻微的太空悬浮呼吸感
-      if (destroyerModel) {
-        destroyerModel.position.y += Math.sin(t * 0.6) * 0.015;
-      }
-
-      for (const f of fighters) {
-        f.position.z -= f.userData.speed * dt;
-        if (f.position.z < f.userData.endZ) {
-          f.position.z = f.userData.startZ;
-        }
-      }
-
-      if (!renderer.xr.isPresenting) {
-        controls.update();
-      }
-      renderer.render(scene, camera);
     });
   </script>
 </body>

@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>WebXR 共和国歼星舰（Venator Class）3D 太空场景</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #02050c;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    #hint {
+      position: fixed;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(230, 240, 255, 0.92);
+      background: rgba(10, 18, 36, 0.8);
+      border: 1px solid rgba(120, 170, 255, 0.35);
+      padding: 8px 18px;
+      border-radius: 999px;
+      font-size: 13px;
+      letter-spacing: 0.5px;
+      pointer-events: none;
+      z-index: 10;
+      white-space: nowrap;
+    }
+    #credit {
+      position: fixed;
+      bottom: 12px;
+      right: 16px;
+      color: rgba(180, 200, 230, 0.6);
+      font-size: 11px;
+      pointer-events: none;
+      z-index: 10;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hint">正在加载歼星舰模型（70MB）：0%...</div>
+  <div id="credit">3D Model: "Venator Class Star Destroyer" by ForkyForklift (CC BY)</div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+    import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+    const hintEl = document.getElementById('hint');
+
+    // 1. 场景、相机与渲染器
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x02050c);
+
+    const camera = new THREE.PerspectiveCamera(
+      55,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      6000
+    );
+    camera.position.set(260, 150, 280);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.xr.enabled = true;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.25;
+    document.body.appendChild(renderer.domElement);
+    document.body.appendChild(VRButton.createButton(renderer));
+
+    // 全方位 3D 自由视角控制器
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.enablePan = true;
+    controls.enableZoom = true;
+    controls.minDistance = 20;
+    controls.maxDistance = 1800;
+    controls.target.set(0, 0, 0);
+    controls.update();
+
+    // 进入/退出 VR 时的视角切换
+    renderer.xr.addEventListener('sessionstart', () => {
+      controls.enabled = false;
+      camera.position.set(0, 55, 160);
+    });
+    renderer.xr.addEventListener('sessionend', () => {
+      controls.enabled = true;
+      camera.position.set(260, 150, 280);
+      controls.target.set(0, 0, 0);
+      controls.update();
+    });
+
+    // 2. 太空布光（兼顾金属反光与阴影层次）
+    const sunLight = new THREE.DirectionalLight(0xfff6e5, 3.4);
+    sunLight.position.set(320, 240, 180);
+    scene.add(sunLight);
+
+    const rimLight = new THREE.DirectionalLight(0x5aa4ff, 1.8);
+    rimLight.position.set(-280, -80, -260);
+    scene.add(rimLight);
+
+    const ambientLight = new THREE.HemisphereLight(0x7c96b8, 0x243044, 1.25);
+    scene.add(ambientLight);
+
+    // 3. 360° 球形星空
+    function createStarfield() {
+      const count = 5500;
+      const positions = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const color = new THREE.Color();
+
+      for (let i = 0; i < count; i++) {
+        const r = 1400 + Math.random() * 2200;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+        positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+        positions[i * 3 + 2] = r * Math.cos(phi);
+
+        const tint = Math.random();
+        if (tint < 0.2) color.setHex(0xb8d4ff);
+        else if (tint < 0.35) color.setHex(0xffe6c4);
+        else color.setHex(0xffffff);
+
+        const b = 0.65 + Math.random() * 0.35;
+        colors[i * 3] = color.r * b;
+        colors[i * 3 + 1] = color.g * b;
+        colors[i * 3 + 2] = color.b * b;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      return new THREE.Points(
+        geo,
+        new THREE.PointsMaterial({ size: 3.0, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false })
+      );
+    }
+    scene.add(createStarfield());
+
+    // 4. 远处的蓝色气态巨行星
+    function createPlanet() {
+      const group = new THREE.Group();
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      const grad = ctx.createLinearGradient(0, 0, 0, 256);
+      grad.addColorStop(0, '#1e3e72');
+      grad.addColorStop(0.28, '#3f76b5');
+      grad.addColorStop(0.5, '#76aedc');
+      grad.addColorStop(0.75, '#2b5992');
+      grad.addColorStop(1, '#142a4d');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 512, 256);
+      for (let i = 0; i < 42; i++) {
+        ctx.fillStyle = `rgba(225, 240, 255, ${0.06 + Math.random() * 0.1})`;
+        ctx.fillRect(0, Math.random() * 256, 512, 3 + Math.random() * 14);
+      }
+
+      const planet = new THREE.Mesh(
+        new THREE.SphereGeometry(290, 48, 32),
+        new THREE.MeshStandardMaterial({ map: new THREE.CanvasTexture(canvas), roughness: 0.88 })
+      );
+      group.add(planet);
+
+      const atmo = new THREE.Mesh(
+        new THREE.SphereGeometry(304, 48, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0x62aeff,
+          transparent: true,
+          opacity: 0.2,
+          side: THREE.BackSide,
+          blending: THREE.AdditiveBlending
+        })
+      );
+      group.add(atmo);
+
+      group.position.set(-620, -90, -1250);
+      return group;
+    }
+    scene.add(createPlanet());
+
+    // 5. 加载 venator_class_star_destroyer.glb 并自动居中/归一化尺寸
+    const dracoLoader = new DRACOLoader();
+    dracoLoader.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/');
+
+    const gltfLoader = new GLTFLoader();
+    gltfLoader.setDRACOLoader(dracoLoader);
+
+    let destroyerModel = null;
+
+    gltfLoader.load(
+      './venator_opt.glb',
+      (gltf) => {
+        const model = gltf.scene;
+
+        // 计算原始包围盒，等比缩放到 620 米长度，并居中放在原点
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z) || 1;
+        const scale = 620 / maxDim;
+
+        model.scale.setScalar(scale);
+        model.position.set(
+          -center.x * scale,
+          -center.y * scale,
+          -center.z * scale
+        );
+
+        // 微调材质环境光响应，防止金属部分过暗
+        model.traverse((child) => {
+          if (child.isMesh && child.material) {
+            child.material.envMapIntensity = 1.2;
+            child.material.needsUpdate = true;
+          }
+        });
+
+        destroyerModel = model;
+        scene.add(model);
+
+        hintEl.textContent = '左键拖拽：全方位旋转 · 滚轮：缩放 · 右键：平移 · 戴上头显点击底部按钮进入 VR';
+      },
+      (xhr) => {
+        if (xhr.total > 0) {
+          const percent = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
+          hintEl.textContent = `正在加载歼星舰模型：${percent}%...`;
+        } else {
+          const mb = (xhr.loaded / (1024 * 1024)).toFixed(1);
+          hintEl.textContent = `正在加载歼星舰模型：已加载 ${mb} MB...`;
+        }
+      },
+      (error) => {
+        console.error('GLB 加载失败:', error);
+        hintEl.style.borderColor = '#ff6b6b';
+        hintEl.style.color = '#ffd6d6';
+        hintEl.textContent = '加载失败：请确认 venator_class_star_destroyer.glb 与 index.html 在同一目录且用本地服务器打开';
+      }
+    );
+
+    // 6. 护卫战机编队
+    const fighters = [];
+    const wingMat = new THREE.MeshStandardMaterial({ color: 0x353e4a, roughness: 0.55, metalness: 0.5 });
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xb5c0cc, roughness: 0.45, metalness: 0.4 });
+    const fighterGlowMat = new THREE.MeshBasicMaterial({ color: 0x60d8ff });
+
+    function createTieLikeFighter() {
+      const f = new THREE.Group();
+      const pod = new THREE.Mesh(new THREE.SphereGeometry(1.3, 10, 8), bodyMat);
+      const wingL = new THREE.Mesh(new THREE.BoxGeometry(0.2, 5.5, 4.2), wingMat);
+      wingL.position.x = -2.6;
+      const wingR = wingL.clone();
+      wingR.position.x = 2.6;
+      const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 5.2, 8), bodyMat);
+      strut.rotation.z = Math.PI / 2;
+      const glow = new THREE.Mesh(new THREE.SphereGeometry(0.42, 8, 6), fighterGlowMat);
+      glow.position.z = 1.3;
+      f.add(pod, wingL, wingR, strut, glow);
+      return f;
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const fighter = createTieLikeFighter();
+      fighter.position.set(
+        (i % 2 === 0 ? -1 : 1) * (80 + i * 26),
+        35 + (i % 3) * 18,
+        -150 - i * 55
+      );
+      fighter.userData = { speed: 22 + Math.random() * 14, startZ: 320, endZ: -580 };
+      scene.add(fighter);
+      fighters.push(fighter);
+    }
+
+    // 7. 自适应与渲染循环
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const clock = new THREE.Clock();
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.elapsedTime;
+
+      // 让巨舰带有极轻微的太空悬浮呼吸感
+      if (destroyerModel) {
+        destroyerModel.position.y += Math.sin(t * 0.6) * 0.015;
+      }
+
+      for (const f of fighters) {
+        f.position.z -= f.userData.speed * dt;
+        if (f.position.z < f.userData.endZ) {
+          f.position.z = f.userData.startZ;
+        }
+      }
+
+      if (!renderer.xr.isPresenting) {
+        controls.update();
+      }
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>

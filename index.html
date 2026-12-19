@@ -107,6 +107,7 @@
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
     import { VRButton } from 'three/addons/webxr/VRButton.js';
+    import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 
     const hintEl = document.getElementById('hint');
     const hud2d = document.getElementById('hud-2d');
@@ -272,6 +273,17 @@
         });
         destroyerModel = model;
         scene.add(model);
+        model.updateMatrixWorld(true);
+
+        // 校准舰艏甲板高度：在中轴线两侧取甲板实面（中轴线有一条甲板缝，射线会打穿）
+        const deckSamples = [hullHeightAt(6, BOW.z), hullHeightAt(-6, BOW.z), hullHeightAt(6, BOW.z + 2.5), hullHeightAt(-6, BOW.z - 2.5)]
+          .filter((v) => v !== null);
+        if (deckSamples.length) {
+          bowDeckY = Math.max(...deckSamples);
+          bowStation.position.y = bowDeckY;
+          if (currentMode === 'shooter') playerRig.position.y = playerFeetY();
+        }
+        setupOrbitMechs();
         updateHint();
       },
       (xhr) => {
@@ -282,27 +294,48 @@
       (err) => {
         console.error(err);
         hintEl.textContent = '加载失败：请确认 venator_opt.glb 存在且使用 HTTPS 或本地服务器打开';
+        setupOrbitMechs();
       }
     );
 
-    // ---------------- 5. 射击模式：全息防御甲板 + 3D HUD 面板 ----------------
-    const shooterDeck = new THREE.Group();
-    shooterDeck.position.set(0, 62, 130); // 位于舰体上方开阔位置
-    const deckBase = new THREE.Mesh(
-      new THREE.CylinderGeometry(7, 7.5, 0.5, 32),
+    // ---------------- 5. 射击模式：舰艏炮位（玩家真的站在战舰船头）+ 3D HUD 面板 ----------------
+    // 歼星舰模型归一化后的坐标系：舰艏朝 +Z（舰艏尖端 z≈310），舰艉朝 -Z，舰桥在 z≈-165
+    // 舰艏飞行甲板在 z≈284 处顶面高度约 y≈-28（模型自带甲板，玩家直接站上去，不再悬空）
+    const BOW = { z: 284, radius: 2.4, padTop: 0.25, eyeHeight: 1.65 };
+    let bowDeckY = -28.0; // 舰艏甲板顶面高度：模型加载完成后用射线检测自动校准
+
+    const bowStation = new THREE.Group(); // 舰艏炮位平台（贴在舰艏飞行甲板上）
+    bowStation.position.set(0, bowDeckY, BOW.z);
+    const padBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(BOW.radius, BOW.radius + 0.3, 0.6, 8),
       new THREE.MeshStandardMaterial({ color: 0x1a2638, roughness: 0.4, metalness: 0.7 })
     );
-    deckBase.position.y = -0.25;
-    shooterDeck.add(deckBase);
-    const deckRing = new THREE.Mesh(
-      new THREE.TorusGeometry(7, 0.08, 8, 48),
+    padBase.position.y = BOW.padTop - 0.3; // 平台顶面 = padTop，底部半埋进甲板
+    padBase.rotation.y = Math.PI / 8;
+    const padRing = new THREE.Mesh(
+      new THREE.TorusGeometry(BOW.radius, 0.055, 8, 48),
       new THREE.MeshBasicMaterial({ color: 0x38d0ff })
     );
-    deckRing.rotation.x = Math.PI / 2;
-    deckRing.position.y = 0.05;
-    shooterDeck.add(deckRing);
-    shooterDeck.visible = false;
-    scene.add(shooterDeck);
+    padRing.rotation.x = Math.PI / 2;
+    padRing.position.y = BOW.padTop + 0.04;
+    bowStation.add(padBase, padRing);
+    bowStation.visible = false;
+    scene.add(bowStation);
+
+    // 玩家在舰艏炮位上的脚底 / 眼睛 / 防御目标点（世界坐标）
+    function playerFeetY() { return bowDeckY + BOW.padTop; }
+    function playerEyePos(out = new THREE.Vector3()) { return out.set(0, playerFeetY() + BOW.eyeHeight, BOW.z); }
+    function getDefenseTarget(out = new THREE.Vector3()) { return out.set(0, playerFeetY() + 1.2, BOW.z + 2); }
+
+    // 船体表面高度探测：从正上方垂直向下打射线，用于把炮位 / 机甲稳稳放到甲板上
+    const hullRay = new THREE.Raycaster();
+    const HULL_DOWN = new THREE.Vector3(0, -1, 0);
+    function hullHeightAt(x, z) {
+      if (!destroyerModel) return null;
+      hullRay.set(new THREE.Vector3(x, 300, z), HULL_DOWN);
+      const hits = hullRay.intersectObject(destroyerModel, true);
+      return hits.length ? hits[0].point.y : null;
+    }
 
     // VR 3D Canvas HUD（显示时间、分数、以及可点击的模式切换按钮）
     const hudCanvas = document.createElement('canvas');
@@ -414,17 +447,22 @@
     let score = 0;
     let kills = 0;
     let spawnTimer = 0;
+    let mechSpawnTimer = 0;
+    let pcYaw = 0, pcPitch = 0;
+    let orbitMechsReady = false;
 
     const drones = [];
+    const mechs = [];       // 场景内全部机甲（探索模式绕舰巡航 + 射击模式敌方突击）
+    const enemyMechs = [];  // 射击模式里的敌方突击机甲（可被射击）
     const beams = [];
     const explosions = [];
 
     function updateHint() {
       if (currentMode === 'explore') {
-        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 | VR：左摇杆自由飞行，右摇杆转向';
+        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 · 舰体周围有 3 台机甲在飞 | VR：左摇杆飞行，右摇杆转向';
         hud2d.style.display = 'none';
       } else {
-        hintEl.textContent = '射击模式：鼠标移动瞄准，左键发射光束 | VR：扣动右手柄扳机键射击攻击型无人机！';
+        hintEl.textContent = '射击模式：站在舰艏炮位朝舰艏前方开火 · 鼠标瞄准 + 左键射击 | VR：右手柄扳机射击 · 无人机 100 分 / 敌人机甲 300~500 分';
         hud2d.style.display = 'block';
       }
     }
@@ -434,29 +472,33 @@
       btnExplore.classList.toggle('active', mode === 'explore');
       btnShooter.classList.toggle('active', mode === 'shooter');
       clearDrones();
+      clearEnemyMechs();
 
       if (mode === 'explore') {
         gameActive = false;
-        shooterDeck.visible = false;
+        bowStation.visible = false;
         blaster.visible = false;
         hudMesh.visible = false;
         playerRig.position.set(220, 120, 240);
         playerRig.rotation.set(0, 0, 0);
+        camera.position.set(0, 0, 0);
+        camera.rotation.set(0, 0, 0);
         controls.enabled = !renderer.xr.isPresenting;
         controls.target.set(0, 0, 0);
         controls.update();
       } else {
-        shooterDeck.visible = true;
+        bowStation.visible = true;
         blaster.visible = renderer.xr.isPresenting;
         hudMesh.visible = renderer.xr.isPresenting;
-        // 将玩家固定在战舰上方防御甲板，面向 -Z 迎击无人机
-        playerRig.position.set(0, 62, 130);
-        playerRig.rotation.set(0, 0, 0);
-        camera.position.set(0, 1.7, 0);
-        if (!renderer.xr.isPresenting) {
-          controls.enabled = false;
-          camera.rotation.set(0, 0, 0);
-        }
+        // 玩家站上舰艏炮位，面朝 +Z（舰艏指向），迎击从舰艏前方扑来的无人机与突击机甲
+        playerRig.position.set(0, playerFeetY(), BOW.z);
+        playerRig.rotation.set(0, Math.PI, 0);
+        camera.position.set(0, BOW.eyeHeight, 0);
+        camera.rotation.order = 'YXZ';
+        camera.rotation.set(0, 0, 0);
+        pcYaw = 0;
+        pcPitch = 0;
+        if (!renderer.xr.isPresenting) controls.enabled = false;
         startGame();
       }
       updateHint();
@@ -464,10 +506,12 @@
 
     function startGame() {
       clearDrones();
+      clearEnemyMechs();
       timeLeft = 60;
       score = 0;
       kills = 0;
       spawnTimer = 0.5;
+      mechSpawnTimer = 3.0;
       gameActive = true;
       updateHudText();
     }
@@ -481,7 +525,7 @@
       const t = Math.max(0, Math.ceil(timeLeft));
       hud2d.textContent = `时间: ${t}s | 击落: ${kills} | 得分: ${score}`;
       if (gameActive) {
-        drawHud3D('防御战 · 剩余时间 ' + t + 's', `得分: ${score}  击落: ${kills}`, '扣动扳机击落红色攻击无人机');
+        drawHud3D('防御战 · 剩余时间 ' + t + 's', `得分: ${score}  击落: ${kills}`, '无人机 100 分 · 敌人机甲 300~500 分（3~5 发）');
       } else if (currentMode === 'shooter') {
         drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '点击上方"射击模式"重新挑战');
       }
@@ -504,15 +548,17 @@
       const wing = new THREE.Mesh(new THREE.TorusGeometry(3.8, 0.25, 6, 12), droneRingMat);
       g.add(wing);
 
-      // 从战舰前方 160~260 米的扇形空域随机生成
-      const angle = (Math.random() - 0.5) * Math.PI * 0.65;
-      const dist = 160 + Math.random() * 100;
+      // 从舰艏正前方的扇形空域随机生成（玩家在舰艏面朝 +Z，所以无人机都在 +Z 方向）
+      const eyePos = playerEyePos(_tmpVec);
+      const angle = (Math.random() - 0.5) * Math.PI * 0.62;
+      const dist = 135 + Math.random() * 105;
       g.position.set(
-        Math.sin(angle) * dist,
-        45 + Math.random() * 65,
-        130 - Math.cos(angle) * dist
+        eyePos.x + Math.sin(angle) * dist,
+        eyePos.y - 18 + Math.random() * 78,
+        eyePos.z + Math.cos(angle) * dist
       );
       g.userData = {
+        droneRef: g,
         speed: 22 + Math.random() * 18 + (60 - timeLeft) * 0.35, // 越到后面越快
         spin: (Math.random() - 0.5) * 4,
         points: 100
@@ -521,19 +567,33 @@
       drones.push(g);
     }
 
-    function spawnExplosion(pos) {
-      const pCount = 16;
+    function destroyDrone(d) {
+      const idx = drones.indexOf(d);
+      if (idx === -1) return;
+      playExplosionSound();
+      spawnExplosion(d.position, 1, 0xff8833);
+      scene.remove(d);
+      drones.splice(idx, 1);
+      kills += 1;
+      score += d.userData.points || 100;
+      updateHudText();
+    }
+
+    function spawnExplosion(pos, scale = 1, color = 0xff8833) {
+      const pCount = Math.round(16 * scale) + 4;
+      const shardSize = 0.9 * (0.55 + 0.45 * scale);
+      const speed = 28 * (0.65 + 0.35 * scale);
       const group = new THREE.Group();
       group.position.copy(pos);
-      const mat = new THREE.MeshBasicMaterial({ color: 0xff8833 });
+      const mat = new THREE.MeshBasicMaterial({ color });
       for (let i = 0; i < pCount; i++) {
-        const shard = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), mat);
+        const shard = new THREE.Mesh(new THREE.BoxGeometry(shardSize, shardSize, shardSize), mat);
         shard.userData = {
-          vel: new THREE.Vector3((Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28)
+          vel: new THREE.Vector3((Math.random() - 0.5) * speed, (Math.random() - 0.5) * speed, (Math.random() - 0.5) * speed)
         };
         group.add(shard);
       }
-      group.userData = { life: 0.45 };
+      group.userData = { life: 0.45 * (0.6 + 0.55 * scale) };
       scene.add(group);
       explosions.push(group);
     }
@@ -565,22 +625,15 @@
         }
       }
 
-      // 2) 射击模式下检测击中无人机
+      // 2) 射击模式下检测击中目标（无人机 / 突击机甲）
       if (currentMode === 'shooter' && gameActive) {
-        const hits = raycaster.intersectObjects(drones, true);
+        const roots = drones.slice();
+        for (const m of enemyMechs) roots.push(m.root);
+        const hits = raycaster.intersectObjects(roots, true);
         if (hits.length > 0) {
-          let target = hits[0].object;
-          while (target.parent && !drones.includes(target)) target = target.parent;
-          const idx = drones.indexOf(target);
-          if (idx !== -1) {
-            playExplosionSound();
-            spawnExplosion(target.position);
-            scene.remove(target);
-            drones.splice(idx, 1);
-            kills += 1;
-            score += target.userData.points || 100;
-            updateHudText();
-          }
+          const owner = findTargetOwner(hits[0].object);
+          if (owner && owner.type === 'drone') destroyDrone(owner.ref);
+          else if (owner && owner.type === 'mech') hitEnemyMech(owner.ref, hits[0].point);
         }
       }
     }
@@ -594,7 +647,6 @@
     });
 
     // 电脑端：射击模式下用鼠标转动视角瞄准 + 左键开枪
-    let pcYaw = 0, pcPitch = 0;
     const keys = {};
     window.addEventListener('keydown', (e) => (keys[e.code] = true));
     window.addEventListener('keyup', (e) => (keys[e.code] = false));
@@ -617,6 +669,531 @@
         fireFromRay(origin, dir);
       }
     });
+
+    // =====================================================================
+    //  8.5 机甲系统：外部 GLB 机甲（带骨骼动画） + 内置程序化机甲
+    // =====================================================================
+    // 【把自己的机甲模型加进来】
+    //   1) 用 Blender / Mixamo 做好模型和动作，导出 .glb（动画片段建议命名 Idle / Walk / Run / Fly / Attack，大小写不限）
+    //      也可以用 gltf-transform 压成 draco 版本（本页的 gltfLoader 已挂 DRACOLoader，可直接读）
+    //   2) 把 .glb 放进同目录下的 mechs/ 文件夹，例如 mechs/colossus.glb
+    //   3) 在下面 MECH_DEFS 里登记一行，字段说明：
+    //      · height   机甲身高（场景单位≈米；玩家视高 1.65 ≈ 1.8 米，所以机甲 19~20 就是约 19~20 米）
+    //      · hp / points / speed  作为"射击模式敌方突击机甲"时的耐久 / 击毁得分 / 飞行速度
+    //      · clips:{ idle:'动作名', walk:'动作名', fly:'动作名' } 手动指定动画片段（名字对不上正则时用）
+    //      · faceYaw  模型正面不是 +Z 时用它修正朝向（弧度）
+    //      · url 不写 → 自动用内置程序化机甲（会走路、会喷焰，不依赖外部文件）
+    //      · 没有动画片段的静态模型也能用：飞行时整体前倾 + 起伏，转弯还会侧倾
+    //   现在 MECH_DEFS 里的三款高达在两个模式里的用途：
+    //      · 探索模式：每种各 ORBIT_PER_MODEL 台（默认 1 台，共 3 台），在歼星舰四周的太空里绕舰巡航（不落甲板）
+    //      · 射击模式：敌人突击机甲从这三款里随机出（RX-78-2 / ν 高达 / 全装独角兽，血量和分值递增）
+    //      · 正面朝向：RX-78-2、ν 高达 正面朝 +Z；全装独角兽正面朝 -Z，用 faceYaw:Math.PI 转正
+    const MECH_DEFS = [
+      { name: 'RX-78-2',        url: './mechs/rx-78-2_gundam_part_2.glb',           height: 19,   clips: { idle: 'G02-SABER' }, hp: 3, points: 300, speed: 10.5 },
+      { name: 'RX-93 ν高达',     url: './mechs/rx-93_nu_gundam.glb',                 height: 18.5, hp: 4, points: 400, speed: 9.5 },
+      { name: 'RX-0 全装独角兽',  url: './mechs/rx-0_full_armor_unicorn_gundam.glb',  height: 20,   faceYaw: Math.PI, hp: 5, points: 500, speed: 8.5 },
+    ];
+    const ORBIT_PER_MODEL = 1; // 探索模式：每种机甲绕舰巡航的台数（三种各 1 台，共 3 台；想多放几台就改大这个数字）
+    const MECH_CLIP_PATTERNS = {
+      idle: /idle|stand|breath|wait|静/i,
+      walk: /walk|march|move|patrol|走/i,
+      fly: /fly|boost|hover|jet|run|dash|飞|冲|跑/i,
+      attack: /attack|shoot|fire|punch|slash|swing|攻|击/i,
+    };
+
+    const _tmpVec = new THREE.Vector3();
+    const _tmpVec2 = new THREE.Vector3();
+    const _tmpDir = new THREE.Vector3();
+    const _tmpQuat = new THREE.Quaternion();
+
+    class Mech {
+      constructor(def, role) {
+        this.def = def || {};
+        this.role = role; // 'enemy'（射击模式敌人） | 'orbit'（探索模式绕舰巡航）
+        this.root = new THREE.Group();
+        this.root.userData.mechRef = this;
+        this.height = this.def.height || (role === 'enemy' ? 20 : 19);
+        this.speed = this.def.speed || (role === 'enemy' ? 10 : 26);
+        this.maxHp = this.def.hp || 3;
+        this.hp = this.maxHp;
+        this.points = this.def.points || 300;
+        this.state = 'idle';
+        this.stateTime = 0;
+        this.time = 0;
+        this.phase = Math.random() * Math.PI * 2;
+        this.mixer = null;
+        this.actions = {};
+        this.current = null;
+        this.rig = null;      // 程序化机甲的关节
+        this.glbRoot = null;  // 外部 GLB 模型
+        this.baseY = 0;
+        this.hpBar = null;
+        this.orbit = null;    // 绕舰巡航轨道参数（role === 'orbit' 时由 setupOrbitMechs 填充）
+        this.dead = false;
+      }
+
+      async init() {
+        let loaded = false;
+        if (this.def.url) {
+          try {
+            await this.loadGLB(this.def.url);
+            loaded = true;
+          } catch (e) {
+            console.warn('[Mech] 外部机甲加载失败，改用内置程序化机甲：', this.def.url, e);
+          }
+        }
+        if (!loaded) this.buildProcedural();
+        if (this.role === 'enemy') this.attachHpBar();
+      }
+
+      // 外部 GLB：归一化尺寸 / 落地对齐 / 建立 AnimationMixer
+      async loadGLB(url) {
+        const gltf = await gltfLoader.loadAsync(url);
+        const model = cloneSkeleton(gltf.scene); // 同一个 glb 可以实例化多台
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const s = this.height / (size.y || 1);
+        model.scale.setScalar(s);
+        model.position.set(-((box.min.x + box.max.x) / 2) * s, -box.min.y * s, -((box.min.z + box.max.z) / 2) * s);
+        model.traverse((o) => { if (o.isMesh) o.frustumCulled = false; }); // 蒙皮动画避免被误裁剪
+        // 中间层 wrap：模型自身的 faceYaw 修正挂在 model 上，animateGlb 的俯仰/摆动改在 wrap 上，互不干扰
+        if (this.def.faceYaw) model.rotation.y = this.def.faceYaw;
+        const wrap = new THREE.Group();
+        wrap.add(model);
+        this.baseY = 0;
+        this.root.add(wrap);
+        this.glbRoot = wrap;
+
+        if (gltf.animations && gltf.animations.length) {
+          const clips = gltf.animations;
+          const custom = this.def.clips || {};
+          const pick = (key) => custom[key]
+            ? THREE.AnimationClip.findByName(clips, custom[key])
+            : clips.find((c) => MECH_CLIP_PATTERNS[key].test(c.name));
+          const found = {};
+          ['idle', 'walk', 'fly', 'attack'].forEach((k) => { const c = pick(k); if (c) found[k] = c; });
+          if (!found.idle) found.idle = clips[0];
+          this.mixer = new THREE.AnimationMixer(model);
+          for (const k in found) {
+            const action = this.mixer.clipAction(found[k]);
+            action.play();
+            action.setEffectiveWeight(k === 'idle' ? 1 : 0);
+            this.actions[k] = action;
+          }
+          this.current = this.actions.idle;
+          this.state = 'idle';
+        }
+      }
+
+      // 状态切换：idle / walk / fly；GLB 用 AnimationMixer 淡入淡出，程序化机甲在 animateRig 里摆姿势
+      setState(name) {
+        if (this.state === name) return;
+        this.state = name;
+        this.stateTime = 0;
+        if (!this.mixer) return;
+        const chain = name === 'idle' ? ['idle'] : name === 'walk' ? ['walk', 'idle'] : ['fly', 'walk', 'idle'];
+        let next = null;
+        for (const k of chain) if (this.actions[k]) { next = this.actions[k]; break; }
+        if (!next || next === this.current) return;
+        next.reset().fadeIn(0.24).play();
+        if (this.current) this.current.fadeOut(0.24);
+        this.current = next;
+      }
+
+      // ---------------- 内置程序化机甲（双足突击机甲，约 9.4 个设计单位高） ----------------
+      buildProcedural() {
+        const enemy = this.role === 'enemy';
+        const k = this.height / 9.42;
+        const mats = {
+          armor: new THREE.MeshStandardMaterial({ color: enemy ? 0x9c3b36 : 0x8b98a8, roughness: 0.46, metalness: 0.55 }),
+          dark: new THREE.MeshStandardMaterial({ color: enemy ? 0x332226 : 0x2c3542, roughness: 0.5, metalness: 0.8 }),
+          accent: new THREE.MeshStandardMaterial({ color: enemy ? 0xe0a23a : 0xd07a22, roughness: 0.38, metalness: 0.6 }),
+          glow: new THREE.MeshBasicMaterial({ color: enemy ? 0xff3a2a : 0x35e2ff }),
+          flame: new THREE.MeshBasicMaterial({ color: 0xff9a3c, transparent: true, opacity: 0.85 }),
+        };
+        const box = (w, h, d, mat, x, y, z, parent) => {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+          m.position.set(x, y, z);
+          parent.add(m);
+          return m;
+        };
+
+        const body = new THREE.Group(); // 整体缩放 + 起伏 / 前倾
+        body.scale.setScalar(k);
+        this.root.add(body);
+
+        // 骨盆
+        const hip = new THREE.Group();
+        hip.position.set(0, 5.35, 0);
+        body.add(hip);
+        box(2.5, 1.05, 1.7, mats.armor, 0, 0, 0, hip);
+        box(1.2, 0.75, 1.85, mats.dark, 0, -0.28, 0, hip);
+        box(0.55, 0.85, 1.1, mats.accent, 1.45, 0.05, 0, hip);
+        box(0.55, 0.85, 1.1, mats.accent, -1.45, 0.05, 0, hip);
+
+        // 双腿：hip(5.05) → 大腿 2.25 → 膝 → 小腿 2.05 → 脚（脚底落在 y≈0）
+        const makeLeg = (side) => {
+          const leg = new THREE.Group();
+          leg.position.set(0.92 * side, 5.05, 0);
+          body.add(leg);
+          box(1.02, 2.25, 1.2, mats.dark, 0, -1.12, 0, leg);
+          box(1.15, 0.7, 1.32, mats.armor, 0, -0.5, 0, leg);
+          const knee = new THREE.Group();
+          knee.position.set(0, -2.25, 0);
+          leg.add(knee);
+          box(0.86, 2.05, 0.98, mats.armor, 0, -1.02, 0, knee);
+          box(0.95, 0.45, 0.45, mats.accent, 0, -0.08, 0.52, knee);
+          box(1.3, 0.55, 2.15, mats.dark, 0, -2.52, 0.35, knee);
+          return { leg, knee };
+        };
+        const L = makeLeg(-1);
+        const R = makeLeg(1);
+
+        // 躯干
+        const torso = new THREE.Group();
+        torso.position.set(0, 5.95, 0);
+        body.add(torso);
+        box(3.1, 2.55, 2.05, mats.armor, 0, 1.28, 0, torso);
+        box(2.0, 1.15, 0.28, mats.dark, 0, 1.55, 1.06, torso);
+        box(0.95, 0.3, 0.14, mats.glow, 0, 1.98, 1.19, torso); // 胸口能量灯
+        box(0.5, 0.5, 0.2, mats.accent, 0.78, 0.72, 1.05, torso);
+        box(0.5, 0.5, 0.2, mats.accent, -0.78, 0.72, 1.05, torso);
+        box(1.95, 1.65, 0.85, mats.dark, 0, 1.35, -1.4, torso); // 背包
+
+        // 背包喷口 + 尾焰（仅 fly 状态显示）
+        const flameGeo = new THREE.ConeGeometry(0.34, 1.9, 10);
+        flameGeo.translate(0, -0.95, 0); // 锥尖移到原点，锥体沿 -Y 伸展
+        const flames = [];
+        for (const sx of [-0.58, 0.58]) {
+          const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.42, 0.6, 10), mats.dark);
+          nozzle.rotation.x = Math.PI / 2;
+          nozzle.position.set(sx, 0.75, -2.05);
+          torso.add(nozzle);
+          const flame = new THREE.Mesh(flameGeo, mats.flame);
+          flame.rotation.x = Math.PI / 2; // 让尾焰朝 -Z（背后）喷
+          flame.position.set(sx, 0.75, -2.3);
+          flame.visible = false;
+          torso.add(flame);
+          flames.push(flame);
+        }
+
+        // 头部
+        const head = new THREE.Group();
+        head.position.set(0, 2.5, 0.1);
+        torso.add(head);
+        box(0.6, 0.3, 0.6, mats.dark, 0, 0.12, 0, head);
+        box(1.15, 0.85, 1.25, mats.armor, 0, 0.55, 0, head);
+        box(0.95, 0.2, 0.12, mats.glow, 0, 0.6, 0.64, head); // 光学眼
+        box(0.08, 0.7, 0.08, mats.accent, 0.42, 1.2, -0.2, head);
+
+        // 手臂（右臂挂一门机炮）
+        const makeArm = (side, withGun) => {
+          const arm = new THREE.Group();
+          arm.position.set(2.05 * side, 1.95, 0);
+          torso.add(arm);
+          box(1.15, 0.95, 1.45, mats.armor, 0, 0.05, 0, arm); // 肩甲
+          box(0.88, 1.7, 0.95, mats.dark, 0, -0.85, 0, arm);
+          const elbow = new THREE.Group();
+          elbow.position.set(0, -1.7, 0);
+          arm.add(elbow);
+          box(0.95, 1.65, 1.0, mats.armor, 0, -0.82, 0, elbow);
+          box(0.72, 0.5, 0.72, mats.dark, 0, -1.78, 0, elbow);
+          if (withGun) {
+            box(0.55, 0.62, 2.6, mats.dark, 0.12, -0.95, -1.15, elbow);
+            const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 1.7, 8), mats.accent);
+            barrel.rotation.x = Math.PI / 2;
+            barrel.position.set(0.12, -0.95, -2.9);
+            elbow.add(barrel);
+            const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8), mats.glow);
+            muzzle.position.set(0.12, -0.95, -3.75);
+            elbow.add(muzzle);
+          }
+          return { arm, elbow };
+        };
+        const AL = makeArm(-1, false);
+        const AR = makeArm(1, true);
+
+        this.rig = {
+          body, torso, head,
+          legL: L.leg, legR: R.leg, kneeL: L.knee, kneeR: R.knee,
+          armL: AL.arm, armR: AR.arm, elbowL: AL.elbow, elbowR: AR.elbow,
+          flames, mats,
+        };
+      }
+
+      // 程序化骨骼动画：idle 待机巡视 / walk 双足步行 / fly 喷射突击
+      animateRig(dt) {
+        const r = this.rig;
+        const t = this.stateTime;
+        // 每帧先复位
+        r.body.position.y = 0;
+        r.body.rotation.set(0, 0, 0);
+        r.torso.rotation.set(0, 0, 0);
+        r.head.rotation.set(0, 0, 0);
+        r.legL.rotation.x = 0; r.legR.rotation.x = 0;
+        r.kneeL.rotation.x = 0.08; r.kneeR.rotation.x = 0.08;
+        r.armL.rotation.set(0, 0, 0); r.armR.rotation.set(0, 0, 0);
+        r.elbowL.rotation.x = -0.3; r.elbowR.rotation.x = -0.4;
+
+        if (this.state === 'idle') {
+          r.body.position.y = Math.sin(t * 1.7 + this.phase) * 0.05;
+          r.torso.rotation.y = Math.sin(t * 0.7 + this.phase) * 0.1;
+          r.head.rotation.y = Math.sin(t * 0.9 + this.phase) * 0.5; // 头部左右扫视
+          r.armL.rotation.x = Math.sin(t * 1.1 + this.phase) * 0.05;
+          r.armR.rotation.x = -0.18 + Math.sin(t * 1.1 + 1) * 0.04;
+          r.flames.forEach((f) => (f.visible = false));
+        } else if (this.state === 'walk') {
+          // 步频跟移动速度挂钩，步幅跟速度挂钩
+          this.walkCycle = (this.walkCycle || 0) + dt * (2.0 + this.speed * 1.25);
+          const p = this.walkCycle;
+          const stride = Math.min(0.62, 0.3 + this.speed * 0.09);
+          r.legL.rotation.x = -Math.sin(p) * stride;
+          r.legR.rotation.x = Math.sin(p) * stride;
+          r.kneeL.rotation.x = 0.12 + Math.max(0, Math.cos(p)) * 0.95;
+          r.kneeR.rotation.x = 0.12 + Math.max(0, -Math.cos(p)) * 0.95;
+          r.armL.rotation.x = Math.sin(p) * stride * 0.7;
+          r.armR.rotation.x = -0.22 - Math.sin(p) * stride * 0.35;
+          r.elbowL.rotation.x = -0.3 - Math.max(0, -Math.sin(p)) * 0.3;
+          r.body.position.y = Math.abs(Math.sin(p)) * 0.14;
+          r.body.rotation.x = 0.07;
+          r.body.rotation.z = Math.sin(p) * 0.035;
+          r.torso.rotation.y = Math.sin(p) * 0.14;
+          r.head.rotation.y = -Math.sin(p) * 0.1;
+          r.flames.forEach((f) => (f.visible = false));
+        } else {
+          // fly：身体前倾、双腿后摆、背包喷焰闪烁
+          r.body.rotation.x = 0.52;
+          r.body.position.y = 0.35 + Math.sin(t * 2.6 + this.phase) * 0.12;
+          r.legL.rotation.x = 0.62 + Math.sin(t * 3.2) * 0.08;
+          r.legR.rotation.x = 0.78 + Math.sin(t * 3.2 + 1.2) * 0.08;
+          r.kneeL.rotation.x = 0.55; r.kneeR.rotation.x = 0.7;
+          r.armL.rotation.x = 0.5 + Math.sin(t * 2.9) * 0.07;
+          r.armR.rotation.x = 0.22 + Math.sin(t * 2.9 + 0.8) * 0.05;
+          r.elbowL.rotation.x = -0.25; r.elbowR.rotation.x = -0.45;
+          r.head.rotation.x = -0.35;
+          r.flames.forEach((f) => { f.visible = true; f.scale.y = 0.75 + Math.random() * 0.6; });
+        }
+      }
+
+      // 没有动画片段的 GLB 也能"动"：整体前倾 / 起伏 / 摆动
+      animateGlb() {
+        const g = this.glbRoot;
+        const t = this.time;
+        const h = this.height;
+        if (this.state === 'fly') {
+          g.rotation.x = 0.45 + Math.sin(t * 2.4) * 0.04;
+          g.rotation.z = 0;
+          g.position.y = this.baseY + Math.sin(t * 2.8) * h * 0.02;
+        } else if (this.state === 'walk') {
+          g.rotation.x = 0.05;
+          g.rotation.z = Math.sin(t * 5) * 0.03;
+          g.position.y = this.baseY + Math.abs(Math.sin(t * 5)) * h * 0.02;
+        } else {
+          g.rotation.x = 0;
+          g.rotation.z = 0;
+          g.position.y = this.baseY + Math.sin(t * 1.6) * h * 0.008;
+        }
+      }
+
+      // 敌方机甲头顶血条
+      attachHpBar() {
+        const c = document.createElement('canvas');
+        c.width = 128;
+        c.height = 32;
+        const tex = new THREE.CanvasTexture(c);
+        const mesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(this.height * 0.56, this.height * 0.14),
+          new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })
+        );
+        mesh.position.set(0, this.height * 1.24, 0); // 预留飞行前倾后机体变高的余量
+        mesh.renderOrder = 5;
+        this.root.add(mesh);
+        this.hpBar = { mesh, ctx: c.getContext('2d'), tex };
+        this.drawHpBar();
+      }
+
+      drawHpBar() {
+        if (!this.hpBar) return;
+        const { ctx, tex } = this.hpBar;
+        ctx.clearRect(0, 0, 128, 32);
+        ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+        ctx.fillRect(0, 0, 128, 32);
+        const n = this.maxHp, gap = 5, pad = 5;
+        const w = (128 - pad * 2 - gap * (n - 1)) / n;
+        for (let i = 0; i < n; i++) {
+          ctx.fillStyle = i < this.hp ? '#ff4b36' : 'rgba(255, 255, 255, 0.16)';
+          ctx.fillRect(pad + i * (w + gap), 7, w, 18);
+        }
+        ctx.strokeStyle = 'rgba(255, 170, 150, 0.9)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, 1, 126, 30);
+        tex.needsUpdate = true;
+      }
+
+      update(dt) {
+        this.time += dt;
+        this.stateTime += dt;
+        if (this.mixer) this.mixer.update(dt);
+        if (this.rig) this.animateRig(dt);
+        else if (this.glbRoot) this.animateGlb();
+        if (this.hpBar) {
+          // 血条始终正对镜头
+          camera.getWorldQuaternion(_tmpQuat);
+          this.hpBar.mesh.quaternion.copy(this.root.quaternion).invert().multiply(_tmpQuat);
+        }
+      }
+    }
+
+    function findTargetOwner(obj) {
+      let o = obj;
+      while (o) {
+        if (o.userData.droneRef) return { type: 'drone', ref: o.userData.droneRef };
+        if (o.userData.mechRef) return { type: 'mech', ref: o.userData.mechRef };
+        o = o.parent;
+      }
+      return null;
+    }
+
+    function removeMech(m) {
+      if (m.dead) return;
+      m.dead = true;
+      scene.remove(m.root);
+      let i = mechs.indexOf(m);
+      if (i !== -1) mechs.splice(i, 1);
+      i = enemyMechs.indexOf(m);
+      if (i !== -1) enemyMechs.splice(i, 1);
+      if (m.hpBar) m.hpBar.tex.dispose();
+      // 程序化机甲的几何体 / 材质是每台独立的，顺手释放；GLB 资源是共享的，不能 dispose
+      if (m.rig) m.root.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
+    }
+
+    function clearEnemyMechs() {
+      for (const m of enemyMechs.slice()) removeMech(m);
+    }
+
+    // 命中敌方机甲：扣 1 点血，血条归零则击毁
+    function hitEnemyMech(m, point) {
+      if (m.dead) return;
+      m.hp -= 1;
+      m.drawHpBar();
+      if (m.hp > 0) {
+        spawnExplosion(point, 0.55, 0xffb347);
+        return;
+      }
+      playExplosionSound();
+      _tmpVec.copy(m.root.position);
+      _tmpVec.y += m.height * 0.55;
+      spawnExplosion(_tmpVec, 2.2, 0xff7a33);
+      kills += 1;
+      score += m.points;
+      removeMech(m);
+      updateHudText();
+    }
+
+    // 探索模式：机甲沿椭圆轨道绕歼星舰巡航（在太空里飞，不落甲板）
+    // 轨道参数由 setupOrbitMechs 生成：cx/cz 椭圆中心、rx/rz 半径、cy 基准高度、bob 上下起伏、speed 线速度、dir ±1 绕行方向
+    function updateOrbitMech(m, dt) {
+      const o = m.orbit;
+      if (!o) return;
+      // 射击模式下隐藏友方巡航机甲，免得和来袭敌人混淆
+      m.root.visible = currentMode !== 'shooter';
+      const rAvg = (o.rx + o.rz) * 0.5;
+      o.angle += o.dir * (o.speed / rAvg) * dt;
+      o.bobT += dt * 0.45;
+      const a = o.angle;
+      m.root.position.set(
+        o.cx + Math.cos(a) * o.rx,
+        o.cy + Math.sin(o.bobT) * o.bob,
+        o.cz + Math.sin(a) * o.rz
+      );
+      // 机头朝轨道切线方向（模型正面 +Z）
+      const vx = -Math.sin(a) * o.rx * o.dir;
+      const vz = Math.cos(a) * o.rz * o.dir;
+      const targetYaw = Math.atan2(vx, vz);
+      let diff = targetYaw - m.root.rotation.y;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      m.root.rotation.y += diff * (dt > 0 ? Math.min(1, dt * 6) : 1);
+      // 向圆心方向侧倾（绕机身纵轴滚转，作用在 root 上，和 animateGlb 的俯仰互不干扰）
+      const targetBank = 0.3 * o.dir;
+      m.root.rotation.z += (targetBank - m.root.rotation.z) * (dt > 0 ? Math.min(1, dt * 2.2) : 1);
+      m.setState('fly');
+    }
+
+    function updateEnemyMech(m, dt) {
+      if (m.dead) return;
+      if (currentMode !== 'shooter' || !gameActive) { m.setState('idle'); return; }
+      const target = getDefenseTarget(_tmpVec);
+      _tmpDir.subVectors(target, m.root.position);
+      const dist = _tmpDir.length();
+      if (dist < 14) { // 撞上舰艏炮位（机甲高约 20，留出机体半径）
+        playExplosionSound();
+        spawnExplosion(m.root.position, 1.5, 0xff7733);
+        removeMech(m);
+        return;
+      }
+      _tmpDir.normalize();
+      m.root.position.addScaledVector(_tmpDir, m.speed * dt);
+      m.root.position.x += Math.cos(m.time * 1.6 + m.phase) * 4 * dt; // 轻微蛇形机动
+      m.root.rotation.y = Math.atan2(_tmpDir.x, _tmpDir.z);
+      m.setState('fly');
+    }
+
+    // 探索模式：三种机甲各 ORBIT_PER_MODEL 台，沿不同半径/高度的椭圆轨道绕歼星舰编队巡航
+    function setupOrbitMechs() {
+      if (orbitMechsReady) return;
+      orbitMechsReady = true;
+      const total = MECH_DEFS.length * ORBIT_PER_MODEL;
+      let idx = 0;
+      MECH_DEFS.forEach((def) => {
+        for (let k = 0; k < ORBIT_PER_MODEL; k++, idx++) {
+          const m = new Mech(def, 'orbit');
+          // 按槽位均匀铺满 360°，错开半径/高度/速度/绕行方向，避免挤成一串
+          const slot = idx / total;
+          m.orbit = {
+            cx: (Math.random() - 0.5) * 80,
+            cz: (Math.random() - 0.5) * 80,
+            rx: 210 + Math.random() * 150,   // 横向半径：舰体半宽 155，从 ±210 以外绕行不穿模
+            rz: 390 + Math.random() * 170,   // 纵向半径：舰体半长 310（舰艏 z≈310、舰艉 z≈-310）
+            cy: 10 + Math.random() * 80,     // 巡航高度（舰体上下约 -75~75）
+            bob: 3 + Math.random() * 8,      // 上下起伏幅度
+            bobT: Math.random() * Math.PI * 2,
+            angle: (0.78 + (idx % total) * 0.17 + Math.random() * 0.08) * Math.PI, // 初始相位落在默认探索视角能看到的一侧（之后自行绕行）
+            dir: idx % 2 === 0 ? 1 : -1,     // 相邻机甲顺/逆时针交错绕行
+            speed: 26 + Math.random() * 10 + idx * 4, // 场景单位/秒（玩家慢速飞行是 75）
+          };
+          m.init().then(() => {
+            if (m.dead) return;
+            scene.add(m.root);
+            mechs.push(m);
+            updateOrbitMech(m, 0); // 立刻摆到轨道上的初始位置和朝向，避免第一帧闪到原点
+          });
+        }
+      });
+    }
+
+    // 射击模式：生成敌方突击机甲（三款模型随机出，从舰艏正前方扑来）
+    function spawnEnemyMech() {
+      if (enemyMechs.length >= 2) { mechSpawnTimer = 1.5; return; }
+      const def = MECH_DEFS[Math.floor(Math.random() * MECH_DEFS.length)] || {};
+      const m = new Mech(def, 'enemy');
+      m.speed = (def.speed || 10) + (60 - timeLeft) * 0.06;
+      m.init().then(() => {
+        if (m.dead || currentMode !== 'shooter' || !gameActive) return;
+        const eyePos = playerEyePos(_tmpVec);
+        const angle = (Math.random() - 0.5) * Math.PI * 0.5;
+        const dist = 105 + Math.random() * 55;
+        m.root.position.set(
+          eyePos.x + Math.sin(angle) * dist,
+          eyePos.y - 6 + Math.random() * 30,
+          eyePos.z + Math.cos(angle) * dist
+        );
+        m.setState('fly');
+        m.root.rotation.y = Math.atan2(-m.root.position.x, BOW.z + 2 - m.root.position.z);
+        scene.add(m.root);
+        mechs.push(m);
+        enemyMechs.push(m);
+      });
+    }
 
     // ---------------- 9. VR 会话切换 ----------------
     renderer.xr.addEventListener('sessionstart', () => {
@@ -689,12 +1266,13 @@
         }
       }
 
-      // (B) 射击模式逻辑（60 秒倒计时 + 刷怪 + 飞行）
+      // (B) 射击模式逻辑（60 秒倒计时 + 刷怪 + 无人机/机甲飞行）
       if (currentMode === 'shooter' && gameActive) {
         timeLeft -= dt;
         if (timeLeft <= 0) {
           timeLeft = 0;
           gameActive = false;
+          clearEnemyMechs();
           updateHudText();
         } else {
           spawnTimer -= dt;
@@ -702,21 +1280,36 @@
             spawnDrone();
             spawnTimer = Math.max(0.55, 1.4 - (60 - timeLeft) * 0.014);
           }
+          mechSpawnTimer -= dt;
+          if (mechSpawnTimer <= 0) {
+            spawnEnemyMech();
+            mechSpawnTimer = 9 + Math.random() * 4;
+          }
           updateHudText();
         }
 
-        const targetPos = shooterDeck.position;
+        // 无人机从舰艏前方扑向炮位
+        const targetPos = getDefenseTarget(_tmpVec2);
         for (let i = drones.length - 1; i >= 0; i--) {
           const d = drones[i];
           moveDir.subVectors(targetPos, d.position).normalize();
           d.position.addScaledVector(moveDir, d.userData.speed * dt);
           d.rotation.z += d.userData.spin * dt;
           if (d.position.distanceTo(targetPos) < 9) {
-            spawnExplosion(d.position);
+            playExplosionSound();
+            spawnExplosion(d.position, 1, 0xff8833);
             scene.remove(d);
             drones.splice(i, 1);
           }
         }
+      }
+
+      // (B2) 机甲：探索模式绕舰巡航 + 射击模式敌方突击机甲
+      for (let i = mechs.length - 1; i >= 0; i--) {
+        const m = mechs[i];
+        if (m.role === 'enemy') updateEnemyMech(m, dt);
+        else updateOrbitMech(m, dt);
+        if (!m.dead) m.update(dt);
       }
 
       // (C) 更新光束与爆炸粒子

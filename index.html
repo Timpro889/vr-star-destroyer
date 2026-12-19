@@ -28,7 +28,16 @@
       padding: 6px 12px;
       border-radius: 999px;
       backdrop-filter: blur(8px);
+      transition: opacity 0.22s ease, transform 0.22s ease;
     }
+    /* 默认收起模式菜单，按 H 键呼出/收起 */
+    body.ui-collapsed #ui-bar {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(-50%) translateY(-18px);
+    }
+    body.ui-collapsed #hint { top: 14px; }
+    body.ui-collapsed #hud-2d { top: 56px; }
     .mode-btn {
       background: rgba(40, 68, 110, 0.55);
       color: #dcebff;
@@ -92,7 +101,7 @@
     }
   </script>
 </head>
-<body>
+<body class="ui-collapsed">
   <div id="ui-bar">
     <button id="btn-explore" class="mode-btn active">探索模式</button>
     <button id="btn-shooter" class="mode-btn">射击模式 (60s)</button>
@@ -459,10 +468,10 @@
 
     function updateHint() {
       if (currentMode === 'explore') {
-        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 · 舰体周围有 3 台机甲在飞 | VR：左摇杆飞行，右摇杆转向';
+        hintEl.textContent = '探索模式：WASD 飞行 · Q/E 升降 · Shift 加速 · 鼠标拖拽视角 · 舰体周围有 3 台机甲在飞 · H 显示菜单 | VR：左摇杆飞行，右摇杆转向';
         hud2d.style.display = 'none';
       } else {
-        hintEl.textContent = '射击模式：站在舰艏炮位朝舰艏前方开火 · 鼠标瞄准 + 左键射击 | VR：右手柄扳机射击 · 无人机 100 分 / 敌人机甲 300~500 分';
+        hintEl.textContent = '射击模式：站在舰艏炮位朝舰艏前方开火 · 鼠标瞄准 + 左键射击 · H 显示菜单 | VR：右手柄扳机射击 · 无人机 100 分 / 敌人机甲 300~500 分';
         hud2d.style.display = 'block';
       }
     }
@@ -527,12 +536,25 @@
       if (gameActive) {
         drawHud3D('防御战 · 剩余时间 ' + t + 's', `得分: ${score}  击落: ${kills}`, '无人机 100 分 · 敌人机甲 300~500 分（3~5 发）');
       } else if (currentMode === 'shooter') {
-        drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '点击上方"射击模式"重新挑战');
+        drawHud3D('时间到！任务结束', `最终得分: ${score}  击落: ${kills}`, '按 H 呼出菜单，点击"射击模式"重新挑战');
       }
     }
 
-    btnExplore.addEventListener('click', () => setMode('explore'));
-    btnShooter.addEventListener('click', () => setMode('shooter'));
+    // 顶部模式菜单：默认收起（body.ui-collapsed），按 H 键呼出/收起；选完模式后自动收起
+    const uiBar = document.getElementById('ui-bar');
+    function setMenuCollapsed(collapsed) {
+      document.body.classList.toggle('ui-collapsed', collapsed);
+      uiBar.setAttribute('aria-hidden', collapsed ? 'true' : 'false');
+    }
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyH' && !e.repeat) {
+        e.preventDefault();
+        setMenuCollapsed(!document.body.classList.contains('ui-collapsed'));
+      }
+    });
+
+    btnExplore.addEventListener('click', () => { setMode('explore'); setMenuCollapsed(true); });
+    btnShooter.addEventListener('click', () => { setMode('shooter'); setMenuCollapsed(true); });
 
     // ---------------- 8. 生成攻击型无人机、光束发射与爆炸 ----------------
     const droneBodyMat = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.4, metalness: 0.8 });
